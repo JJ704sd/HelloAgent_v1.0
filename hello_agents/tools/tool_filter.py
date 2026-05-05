@@ -54,6 +54,8 @@ class ReadOnlyFilter(ToolFilter):
         "Glob", "GlobTool",
         "Grep", "GrepTool",
         "Skill", "SkillTool",
+        "MemoryTool", "SearchTool",
+        "Terminal", "TerminalTool",
     }
     
     def __init__(self, additional_allowed: Optional[List[str]] = None):

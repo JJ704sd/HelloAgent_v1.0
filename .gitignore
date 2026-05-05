@@ -161,3 +161,8 @@ cython_debug/
 .obsidian
 .pytest_cache
 .venv
+
+# Local test/run artifacts
+tool-output/
+.tmp-pytest/
+pytest-cache-files-*/

@@ -1,307 +1,374 @@
-"""ContextBuilder - GSSC流水线实现
+"""ContextBuilder - GSSC context engineering pipeline.
 
-实现 Gather-Select-Structure-Compress 上下文构建流程：
-1. Gather: 从多源收集候选信息（历史、工具结果）
-2. Select: 基于优先级、相关性、多样性筛选
-3. Structure: 组织成结构化上下文模板
-4. Compress: 在预算内压缩与规范化
-
-注意：MemoryTool 和 RAGTool 已被移除，如需使用请自行实现
+The builder implements a small, production-friendly version of the
+Gather-Select-Structure-Compress loop described in Chapter 9. It can pull
+candidate context from MemoryTool, RAGTool, recent conversation history and
+caller-provided packets, then build a stable sectioned prompt.
 """
 
-from typing import Dict, Any, List, Optional, Tuple
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from datetime import datetime
-import tiktoken
 import math
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import tiktoken
+except Exception:  # pragma: no cover - optional dependency fallback
+    tiktoken = None
 
 from ..core.message import Message
 
 
+def count_tokens(text: str) -> int:
+    """Estimate token count with tiktoken when available."""
+    if not text:
+        return 0
+    if tiktoken is not None:
+        try:
+            encoding = tiktoken.get_encoding("cl100k_base")
+            return len(encoding.encode(text))
+        except Exception:
+            pass
+
+    cjk_chars = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    words = len(re.findall(r"[A-Za-z0-9_]+", text))
+    return max(1, int(cjk_chars + words * 1.3))
+
+
 @dataclass
 class ContextPacket:
-    """上下文信息包"""
+    """Candidate context item used by the GSSC pipeline."""
+
     content: str
     timestamp: datetime = field(default_factory=datetime.now)
     metadata: Dict[str, Any] = field(default_factory=dict)
     token_count: int = 0
-    relevance_score: float = 0.0  # 0.0-1.0
-    
-    def __post_init__(self):
-        """自动计算token数"""
-        if self.token_count == 0:
+    relevance_score: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.token_count <= 0:
             self.token_count = count_tokens(self.content)
+        self.relevance_score = max(0.0, min(1.0, float(self.relevance_score)))
 
 
 @dataclass
 class ContextConfig:
-    """上下文构建配置"""
-    max_tokens: int = 8000  # 总预算
-    reserve_ratio: float = 0.15  # 生成余量（10-20%）
-    min_relevance: float = 0.3  # 最小相关性阈值
-    enable_mmr: bool = True  # 启用最大边际相关性（多样性）
-    mmr_lambda: float = 0.7  # MMR平衡参数（0=纯多样性, 1=纯相关性）
-    system_prompt_template: str = ""  # 系统提示模板
-    enable_compression: bool = True  # 启用压缩
-    
+    """Context construction settings."""
+
+    max_tokens: int = 8000
+    reserve_ratio: float = 0.15
+    min_relevance: float = 0.3
+    enable_compression: bool = True
+    recency_weight: float = 0.3
+    relevance_weight: float = 0.7
+    recent_history_limit: int = 5
+
+    # Backward-compatible fields from the existing implementation.
+    enable_mmr: bool = False
+    mmr_lambda: float = 0.7
+    system_prompt_template: str = ""
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.reserve_ratio <= 1.0:
+            raise ValueError("reserve_ratio must be in [0, 1]")
+        if not 0.0 <= self.min_relevance <= 1.0:
+            raise ValueError("min_relevance must be in [0, 1]")
+        total = self.recency_weight + self.relevance_weight
+        if total <= 0:
+            raise ValueError("recency_weight + relevance_weight must be positive")
+        self.recency_weight = self.recency_weight / total
+        self.relevance_weight = self.relevance_weight / total
+
     def get_available_tokens(self) -> int:
-        """获取可用token预算（扣除余量）"""
-        return int(self.max_tokens * (1 - self.reserve_ratio))
+        return max(1, int(self.max_tokens * (1 - self.reserve_ratio)))
 
 
 class ContextBuilder:
-    """上下文构建器 - GSSC流水线
-
-    注意：MemoryTool 和 RAGTool 已被移除，此类暂时不可用
-
-    用法示例：
-    ```python
-    builder = ContextBuilder(
-        config=ContextConfig(max_tokens=8000)
-    )
-
-    context = builder.build(
-        user_query="用户问题",
-        conversation_history=[...],
-        system_instructions="系统指令"
-    )
-    ```
-    """
+    """Build optimized model context using Gather-Select-Structure-Compress."""
 
     def __init__(
         self,
-        config: Optional[ContextConfig] = None
-    ):
+        memory_tool: Any = None,
+        rag_tool: Any = None,
+        config: Optional[ContextConfig] = None,
+    ) -> None:
+        self.memory_tool = memory_tool
+        self.rag_tool = rag_tool
         self.config = config or ContextConfig()
-        self._encoding = tiktoken.get_encoding("cl100k_base")
-    
+
     def build(
         self,
         user_query: str,
         conversation_history: Optional[List[Message]] = None,
         system_instructions: Optional[str] = None,
-        additional_packets: Optional[List[ContextPacket]] = None
+        additional_packets: Optional[List[ContextPacket]] = None,
+        custom_packets: Optional[List[ContextPacket]] = None,
     ) -> str:
-        """构建完整上下文
-        
-        Args:
-            user_query: 用户查询
-            conversation_history: 对话历史
-            system_instructions: 系统指令
-            additional_packets: 额外的上下文包
-            
-        Returns:
-            结构化上下文字符串
+        """Build a sectioned context string.
+
+        ``custom_packets`` is the Chapter 9 API name. ``additional_packets`` is
+        retained for compatibility with the earlier local implementation.
         """
-        # 1. Gather: 收集候选信息
+        merged_packets = []
+        if additional_packets:
+            merged_packets.extend(additional_packets)
+        if custom_packets:
+            merged_packets.extend(custom_packets)
+
         packets = self._gather(
             user_query=user_query,
             conversation_history=conversation_history or [],
             system_instructions=system_instructions,
-            additional_packets=additional_packets or []
+            custom_packets=merged_packets,
         )
-        
-        # 2. Select: 筛选与排序
-        selected_packets = self._select(packets, user_query)
-        
-        # 3. Structure: 组织成结构化模板
-        structured_context = self._structure(
-            selected_packets=selected_packets,
-            user_query=user_query,
-            system_instructions=system_instructions
-        )
-        
-        # 4. Compress: 压缩与规范化（如果超预算）
-        final_context = self._compress(structured_context)
-        
-        return final_context
-    
+        selected = self._select(packets, user_query, self.config.get_available_tokens())
+        structured = self._structure(selected, user_query)
+        return self._compress(structured, self.config.get_available_tokens())
+
+    def evaluate_context(self, context: str, user_query: str = "") -> Dict[str, Any]:
+        """Return lightweight quality metrics for a built context."""
+        sections = [part for part in context.split("\n\n") if part.strip()]
+        token_count = count_tokens(context)
+        density = min(1.0, len(sections) / 5.0)
+        relevance = self._calculate_relevance(context, user_query) if user_query else 0.0
+        utilization = token_count / max(1, self.config.get_available_tokens())
+        suggestions: List[str] = []
+        if utilization > 0.95:
+            suggestions.append("Context is near the token budget; raise min_relevance or reduce retrieved limits.")
+        if relevance < self.config.min_relevance and user_query:
+            suggestions.append("Context appears weakly related to the query; inspect retrieval sources.")
+        if "[Evidence]" not in context:
+            suggestions.append("No evidence section was included; add RAG, memory, or terminal packets when factual grounding matters.")
+
+        return {
+            "token_count": token_count,
+            "budget": self.config.get_available_tokens(),
+            "utilization": utilization,
+            "section_count": len(sections),
+            "information_density": density,
+            "query_relevance": relevance,
+            "suggestions": suggestions,
+        }
+
     def _gather(
         self,
         user_query: str,
         conversation_history: List[Message],
         system_instructions: Optional[str],
-        additional_packets: List[ContextPacket]
+        custom_packets: List[ContextPacket],
     ) -> List[ContextPacket]:
-        """Gather: 收集候选信息"""
-        packets = []
-        
-        # P0: 系统指令（强约束）
+        packets: List[ContextPacket] = []
+
         if system_instructions:
-            packets.append(ContextPacket(
-                content=system_instructions,
-                metadata={"type": "instructions"}
-            ))
+            packets.append(
+                ContextPacket(
+                    content=system_instructions,
+                    relevance_score=1.0,
+                    metadata={"type": "instructions", "priority": "high"},
+                )
+            )
 
-        # 注意：MemoryTool 和 RAGTool 已被移除
-        # 如需使用记忆和知识库功能，请自行实现
+        packets.extend(self._memory_packets(user_query))
+        packets.extend(self._rag_packets(user_query))
 
-        # P3: 对话历史（辅助材料）
-        if conversation_history:
-            # 只保留最近N条
-            recent_history = conversation_history[-10:]
-            history_text = "\n".join([
-                f"[{msg.role}] {msg.content}"
-                for msg in recent_history
-            ])
-            packets.append(ContextPacket(
-                content=history_text,
-                metadata={"type": "history", "count": len(recent_history)}
-            ))
+        for message in conversation_history[-self.config.recent_history_limit :]:
+            packets.append(
+                ContextPacket(
+                    content=f"{message.role}: {message.content}",
+                    timestamp=getattr(message, "timestamp", datetime.now()) or datetime.now(),
+                    relevance_score=0.6,
+                    metadata={"type": "history", "role": message.role},
+                )
+            )
 
-        # 添加额外包
-        packets.extend(additional_packets)
-
+        packets.extend(custom_packets)
         return packets
-    
+
+    def _memory_packets(self, query: str) -> List[ContextPacket]:
+        if not self.memory_tool:
+            return []
+        try:
+            result = self._call_tool(self.memory_tool, "search", query=query, limit=8, min_importance=0.0)
+            items = result.get("results", []) if isinstance(result, dict) else []
+        except Exception:
+            return []
+
+        packets: List[ContextPacket] = []
+        for item in items:
+            content = item.get("content", "")
+            if not content:
+                continue
+            ts = _parse_datetime(item.get("timestamp"))
+            importance = float(item.get("importance", 0.5))
+            packets.append(
+                ContextPacket(
+                    content=f"[Memory:{item.get('memory_type', 'memory')}] {content}",
+                    timestamp=ts,
+                    relevance_score=max(0.2, min(1.0, importance)),
+                    metadata={"type": "related_memory", "source": "memory", "memory_id": item.get("id")},
+                )
+            )
+        return packets
+
+    def _rag_packets(self, query: str) -> List[ContextPacket]:
+        if not self.rag_tool:
+            return []
+        try:
+            result = self._call_tool(self.rag_tool, "search", query=query, limit=5, min_score=0.0)
+            items = result.get("results", []) if isinstance(result, dict) else []
+        except Exception:
+            return []
+
+        packets: List[ContextPacket] = []
+        for item in items:
+            content = item.get("content", "")
+            if not content:
+                continue
+            source = item.get("metadata", {}).get("document_id") or item.get("document_id") or "knowledge"
+            score = float(item.get("score", 0.5))
+            packets.append(
+                ContextPacket(
+                    content=f"[Knowledge:{source}] {content}",
+                    relevance_score=max(0.2, min(1.0, score)),
+                    metadata={"type": "knowledge_base", "source": "rag", "document_id": source},
+                )
+            )
+        return packets
+
+    def _call_tool(self, tool: Any, action: str, **kwargs: Any) -> Dict[str, Any]:
+        if hasattr(tool, "execute"):
+            return tool.execute(action, **kwargs)
+        response = tool.run({"action": action, **kwargs})
+        return getattr(response, "data", response)
+
     def _select(
         self,
         packets: List[ContextPacket],
-        user_query: str
+        user_query: str,
+        available_tokens: int,
     ) -> List[ContextPacket]:
-        """Select: 基于分数与预算的筛选"""
-        # 1) 计算相关性（关键词重叠）
-        query_tokens = set(user_query.lower().split())
-        for packet in packets:
-            content_tokens = set(packet.content.lower().split())
-            if len(query_tokens) > 0:
-                overlap = len(query_tokens & content_tokens)
-                packet.relevance_score = overlap / len(query_tokens)
+        system_packets = [p for p in packets if p.metadata.get("type") == "instructions"]
+        candidates = [p for p in packets if p.metadata.get("type") != "instructions"]
+
+        scored: List[Tuple[float, ContextPacket]] = []
+        for packet in candidates:
+            calculated = self._calculate_relevance(packet.content, user_query)
+            if packet.relevance_score == 0.5:
+                packet.relevance_score = calculated
             else:
-                packet.relevance_score = 0.0
-        
-        # 2) 计算新近性（指数衰减）
-        def recency_score(ts: datetime) -> float:
-            delta = max((datetime.now() - ts).total_seconds(), 0)
-            tau = 3600  # 1小时时间尺度，可暴露到配置
-            return math.exp(-delta / tau)
-        
-        # 3) 计算复合分：0.7*相关性 + 0.3*新近性
-        scored_packets: List[Tuple[float, ContextPacket]] = []
-        for p in packets:
-            rec = recency_score(p.timestamp)
-            score = 0.7 * p.relevance_score + 0.3 * rec
-            scored_packets.append((score, p))
-        
-        # 4) 系统指令单独拿出，固定纳入
-        system_packets = [p for (_, p) in scored_packets if p.metadata.get("type") == "instructions"]
-        remaining = [p for (s, p) in sorted(scored_packets, key=lambda x: x[0], reverse=True)
-                     if p.metadata.get("type") != "instructions"]
-        
-        # 5) 依据 min_relevance 过滤（对非系统包）
-        filtered = [p for p in remaining if p.relevance_score >= self.config.min_relevance]
-        
-        # 6) 按预算填充
-        available_tokens = self.config.get_available_tokens()
+                packet.relevance_score = max(packet.relevance_score, calculated)
+            if packet.relevance_score < self.config.min_relevance:
+                continue
+            recency = self._calculate_recency(packet.timestamp)
+            score = self.config.relevance_weight * packet.relevance_score + self.config.recency_weight * recency
+            scored.append((score, packet))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+
         selected: List[ContextPacket] = []
         used_tokens = 0
-        
-        # 先放入系统指令（不排序）
-        for p in system_packets:
-            if used_tokens + p.token_count <= available_tokens:
-                selected.append(p)
-                used_tokens += p.token_count
-        
-        # 再按分数加入其余
-        for p in filtered:
-            if used_tokens + p.token_count > available_tokens:
+        for packet in system_packets:
+            if used_tokens + packet.token_count <= available_tokens:
+                selected.append(packet)
+                used_tokens += packet.token_count
+
+        for _, packet in scored:
+            if used_tokens + packet.token_count > available_tokens:
                 continue
-            selected.append(p)
-            used_tokens += p.token_count
-        
+            selected.append(packet)
+            used_tokens += packet.token_count
         return selected
-    
-    def _structure(
-        self,
-        selected_packets: List[ContextPacket],
-        user_query: str,
-        system_instructions: Optional[str]
-    ) -> str:
-        """Structure: 组织成结构化上下文模板"""
-        sections = []
-        
-        # [Role & Policies] - 系统指令
-        p0_packets = [p for p in selected_packets if p.metadata.get("type") == "instructions"]
-        if p0_packets:
-            role_section = "[Role & Policies]\n"
-            role_section += "\n".join([p.content for p in p0_packets])
-            sections.append(role_section)
-        
-        # [Task] - 当前任务
-        sections.append(f"[Task]\n用户问题：{user_query}")
-        
-        # [State] - 任务状态
-        p1_packets = [p for p in selected_packets if p.metadata.get("type") == "task_state"]
-        if p1_packets:
-            state_section = "[State]\n关键进展与未决问题：\n"
-            state_section += "\n".join([p.content for p in p1_packets])
-            sections.append(state_section)
-        
-        # [Evidence] - 事实证据
-        p2_packets = [
-            p for p in selected_packets
-            if p.metadata.get("type") in {"related_memory", "knowledge_base", "retrieval", "tool_result"}
+
+    def _structure(self, selected_packets: List[ContextPacket], user_query: str) -> str:
+        sections: List[str] = []
+
+        instructions = [p.content for p in selected_packets if p.metadata.get("type") == "instructions"]
+        if instructions:
+            sections.append("[Role & Policies]\n" + "\n".join(instructions))
+
+        sections.append(f"[Task]\n{user_query}")
+
+        state_packets = [p for p in selected_packets if p.metadata.get("type") in {"task_state", "note"}]
+        if state_packets:
+            sections.append("[State]\n" + "\n\n".join(p.content for p in state_packets))
+
+        evidence_packets = [
+            p
+            for p in selected_packets
+            if p.metadata.get("type") in {"knowledge_base", "related_memory", "retrieval", "tool_result", "terminal"}
         ]
-        if p2_packets:
-            evidence_section = "[Evidence]\n事实与引用：\n"
-            for p in p2_packets:
-                evidence_section += f"\n{p.content}\n"
-            sections.append(evidence_section)
-        
-        # [Context] - 辅助材料（历史等）
-        p3_packets = [p for p in selected_packets if p.metadata.get("type") == "history"]
-        if p3_packets:
-            context_section = "[Context]\n对话历史与背景：\n"
-            context_section += "\n".join([p.content for p in p3_packets])
-            sections.append(context_section)
-        
-        # [Output] - 输出约束
-        output_section = """[Output]
-                            请按以下格式回答：
-                            1. 结论（简洁明确）
-                            2. 依据（列出支撑证据及来源）
-                            3. 风险与假设（如有）
-                            4. 下一步行动建议（如适用）"""
-        sections.append(output_section)
-        
+        if evidence_packets:
+            sections.append("[Evidence]\n" + "\n---\n".join(p.content for p in evidence_packets))
+
+        history_packets = [p for p in selected_packets if p.metadata.get("type") == "history"]
+        other_packets = [
+            p
+            for p in selected_packets
+            if p.metadata.get("type") not in {"instructions", "task_state", "note", "knowledge_base", "related_memory", "retrieval", "tool_result", "terminal", "history"}
+        ]
+        context_parts = [p.content for p in history_packets + other_packets]
+        if context_parts:
+            sections.append("[Context]\n" + "\n".join(context_parts))
+
+        sections.append("[Output]\nProvide an accurate answer grounded in the supplied context. State assumptions and next actions when useful.")
         return "\n\n".join(sections)
-    
-    def _compress(self, context: str) -> str:
-        """Compress: 压缩与规范化"""
-        if not self.config.enable_compression:
+
+    def _compress(self, context: str, max_tokens: int) -> str:
+        if not self.config.enable_compression or count_tokens(context) <= max_tokens:
             return context
-        
-        current_tokens = count_tokens(context)
-        available_tokens = self.config.get_available_tokens()
-        
-        if current_tokens <= available_tokens:
-            return context
-        
-        # 简单截断策略（保留前N个token）
-        # 实际应用中可用LLM做高保真摘要
-        print(f"⚠️ 上下文超预算 ({current_tokens} > {available_tokens})，执行截断")
-        
-        # 按段落截断，保留结构
-        lines = context.split("\n")
-        compressed_lines = []
-        used_tokens = 0
-        
-        for line in lines:
-            line_tokens = count_tokens(line)
-            if used_tokens + line_tokens > available_tokens:
-                break
-            compressed_lines.append(line)
-            used_tokens += line_tokens
-        
-        return "\n".join(compressed_lines)
+
+        sections = [section for section in context.split("\n\n") if section.strip()]
+        kept: List[str] = []
+        used = 0
+        for section in sections:
+            section_tokens = count_tokens(section)
+            if used + section_tokens <= max_tokens:
+                kept.append(section)
+                used += section_tokens
+                continue
+            remaining = max_tokens - used
+            if remaining > 20:
+                kept.append(_truncate_to_tokens(section, remaining) + "\n[... compressed ...]")
+            break
+        return "\n\n".join(kept)
+
+    def _calculate_relevance(self, content: str, query: str) -> float:
+        query_terms = _terms(query)
+        if not query_terms:
+            return 0.0
+        content_terms = _terms(content)
+        if not content_terms:
+            return 0.0
+        overlap = len(query_terms & content_terms)
+        return min(1.0, overlap / len(query_terms))
+
+    def _calculate_recency(self, timestamp: datetime) -> float:
+        age_hours = max((datetime.now() - timestamp).total_seconds() / 3600, 0.0)
+        return max(0.1, min(1.0, math.exp(-0.1 * age_hours / 24)))
 
 
-def count_tokens(text: str) -> int:
-    """计算文本token数（使用tiktoken）"""
-    try:
-        encoding = tiktoken.get_encoding("cl100k_base")
-        return len(encoding.encode(text))
-    except Exception:
-        # 降级方案：粗略估算（1 token ≈ 4 字符）
-        return len(text) // 4
+def _terms(text: str) -> set[str]:
+    return {term.lower() for term in re.findall(r"[\w\u4e00-\u9fff]+", text) if term.strip()}
 
+
+def _parse_datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    return datetime.now()
+
+
+def _truncate_to_tokens(text: str, max_tokens: int) -> str:
+    if count_tokens(text) <= max_tokens:
+        return text
+    words = text.split()
+    if words:
+        return " ".join(words[:max_tokens])
+    return text[: max_tokens * 2]

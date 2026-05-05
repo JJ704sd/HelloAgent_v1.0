@@ -29,6 +29,10 @@ from .agents.plan_solve_agent import PlanSolveAgent
 # 工具系统
 from .tools.registry import ToolRegistry, global_registry
 from .tools.builtin.calculator import CalculatorTool, calculate
+from .tools.builtin.memory_tool import MemoryTool
+from .tools.builtin.rag_tool import RAGTool
+from .tools.builtin.note_tool import NoteTool
+from .tools.builtin.terminal_tool import TerminalTool
 
 __all__ = [
     # 版本信息
@@ -54,5 +58,9 @@ __all__ = [
     "global_registry",
     "CalculatorTool",
     "calculate",
+    "MemoryTool",
+    "RAGTool",
+    "NoteTool",
+    "TerminalTool",
 ]
 
